@@ -8,8 +8,10 @@ setting in main.py. Log files contain QQ ids and must never be committed.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -18,10 +20,36 @@ JUDGE = "judge"
 BLOCKED = "blocked"
 COMMAND = "command"
 THINK = "think"
+_TAIL_CHUNK_BYTES = 8 * 1024
 
 
 def _date_key(stamp: datetime) -> str:
     return stamp.strftime("%Y%m%d")
+
+
+def _log_date(path: Path) -> str | None:
+    key = path.stem.removeprefix("decisions-")
+    return key if len(key) == 8 and key.isascii() and key.isdigit() else None
+
+
+def _latest_lines(path: Path) -> Iterator[bytes]:
+    """Read a JSONL file newest-first without loading the whole day."""
+    with path.open("rb") as handle:
+        position = handle.seek(0, 2)
+        fragments: list[bytes] = []
+        while position:
+            size = min(position, _TAIL_CHUNK_BYTES)
+            position -= size
+            handle.seek(position)
+            head, *lines = handle.read(size).split(b"\n")
+            if not lines:
+                fragments.append(head)
+                continue
+            yield b"".join([lines.pop(), *reversed(fragments)])
+            yield from reversed(lines)
+            fragments = [head]
+        if fragments:
+            yield b"".join(reversed(fragments))
 
 
 class DecisionLog:
@@ -48,12 +76,19 @@ class DecisionLog:
         days: int = 7,
     ) -> None:
         with self._lock:
-            self._dir = Path(directory) if directory is not None else None
-            self._enabled = bool(enabled) and self._dir is not None
             try:
-                self._days = max(1, int(days or 7))
+                retention_days = max(1, int(days or 7))
             except (TypeError, ValueError):
-                self._days = 7
+                retention_days = 7
+            new_dir = Path(directory) if directory is not None else None
+            new_enabled = bool(enabled) and new_dir is not None
+            if new_dir != self._dir or retention_days != self._days or (
+                new_enabled and not self._enabled
+            ):
+                self._last_sweep = 0.0
+            self._dir = new_dir
+            self._enabled = new_enabled
+            self._days = retention_days
 
     @property
     def enabled(self) -> bool:
@@ -62,14 +97,19 @@ class DecisionLog:
     def append(self, kind: str, **fields) -> None:
         if not self._enabled or self._dir is None:
             return
-        stamp = datetime.now()
-        payload: dict = {"ts": stamp.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind}
-        for key, value in fields.items():
-            if value is None or value == "":
-                continue
-            if isinstance(value, (bool, int, float, str)):
-                payload[key] = value
         with self._lock:
+            # Configuration can change between the fast path and lock acquisition.
+            if not self._enabled or self._dir is None:
+                return
+            stamp = datetime.now()
+            payload: dict = {"ts": stamp.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind}
+            for key, value in fields.items():
+                if value is None or value == "" or key == "ts":
+                    continue
+                if isinstance(value, float) and not math.isfinite(value):
+                    continue
+                if isinstance(value, (bool, int, float, str)):
+                    payload[key] = value
             self._record_unlocked(kind, payload, stamp)
 
     def _record_unlocked(self, kind: str, payload: dict, stamp: datetime) -> None:
@@ -107,11 +147,9 @@ class DecisionLog:
         self._sweep_unlocked(time.time())
 
     def sweep(self, now: float | None = None) -> None:
-        if not self._enabled or self._dir is None:
-            return
-        current = time.time() if now is None else now
         with self._lock:
-            self._sweep_unlocked(current)
+            if self._enabled and self._dir is not None:
+                self._sweep_unlocked(time.time() if now is None else now)
 
     def _sweep_unlocked(self, now: float) -> None:
         if now - self._last_sweep < 3600:
@@ -119,21 +157,24 @@ class DecisionLog:
         self._last_sweep = now
         try:
             cutoff = (
-                datetime.now() - timedelta(days=max(1, self._days))
+                datetime.now() - timedelta(days=self._days - 1)
             ).strftime("%Y%m%d")
             for path in self._dir.glob("decisions-*.jsonl"):
-                stem = path.stem.removeprefix("decisions-")
-                if stem.isdigit() and stem < cutoff:
+                key = _log_date(path)
+                if key is not None and key < cutoff:
                     path.unlink(missing_ok=True)
         except OSError:
             return
 
     def snapshot(self) -> dict:
         with self._lock:
+            today = _date_key(datetime.now())
             return {
                 "enabled": self._enabled,
-                "date": self._date_key,
-                "scene_today": dict(self._scene_today),
+                "date": today,
+                "scene_today": (
+                    dict(self._scene_today) if self._date_key == today else {}
+                ),
                 "scene_total": dict(self._scene_total),
                 "source_total": dict(self._source_total),
                 "blocked_total": dict(self._blocked_total),
@@ -147,35 +188,39 @@ class DecisionLog:
             }
 
     def tail(self, n: int, *, max_files: int = 3) -> list[dict]:
-        if not self._enabled or self._dir is None or n <= 0:
+        if n <= 0:
             return []
         with self._lock:
+            if not self._enabled or self._dir is None:
+                return []
             dates: list[str] = []
             try:
                 for path in self._dir.glob("decisions-*.jsonl"):
-                    stem = path.stem.removeprefix("decisions-")
-                    if stem.isdigit():
-                        dates.append(stem)
+                    key = _log_date(path)
+                    if key is not None:
+                        dates.append(key)
             except OSError:
                 return []
             dates.sort(reverse=True)
             entries: list[dict] = []
             for date in dates[:max(1, max_files)]:
                 try:
-                    lines = (
-                        self._dir / f"decisions-{date}.jsonl"
-                    ).read_text(encoding="utf-8").splitlines()
+                    for raw in _latest_lines(self._dir / f"decisions-{date}.jsonl"):
+                        if not raw.strip():
+                            continue
+                        try:
+                            entry = json.loads(raw.decode("utf-8"))
+                        except (UnicodeDecodeError, ValueError, RecursionError):
+                            continue
+                        if not isinstance(entry, dict) or not isinstance(
+                            entry.get("kind"), str
+                        ):
+                            continue
+                        entries.append(entry)
+                        if len(entries) >= n:
+                            return entries
                 except OSError:
                     continue
-                for raw in reversed(lines):
-                    if not raw.strip():
-                        continue
-                    try:
-                        entries.append(json.loads(raw))
-                    except json.JSONDecodeError:
-                        continue
-                    if len(entries) >= n:
-                        return entries[:n]
             return entries
 
 
@@ -236,7 +281,11 @@ def format_entry(entry: dict) -> str:
         return line
     if kind == JUDGE:
         latency = entry.get("latency_ms")
-        tail = f" {int(latency)}ms" if isinstance(latency, (int, float)) else ""
+        tail = (
+            f" {int(latency)}ms"
+            if type(latency) is int or (isinstance(latency, float) and math.isfinite(latency))
+            else ""
+        )
         if entry.get("timed_out"):
             tail += " 超时"
         elif entry.get("action") == "error":

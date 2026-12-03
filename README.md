@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/版本-1.15.2-blue)](CHANGELOG.md)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.10.4-green)](https://github.com/AstrBotDevs/AstrBot)
 [![License](https://img.shields.io/badge/许可证-AGPL--3.0--only-orange)](LICENSE)
-[![Tests](https://img.shields.io/badge/测试-pytest%20170%E2%9C%93-brightgreen)](#开发与测试)
+[![Tests](https://github.com/blcj114514/astrbot_plugin_scene_switch/actions/workflows/tests.yml/badge.svg)](https://github.com/blcj114514/astrbot_plugin_scene_switch/actions/workflows/tests.yml)
 
 </div>
 
@@ -104,7 +104,9 @@ git clone https://github.com/blcj114514/astrbot_plugin_scene_switch.git astrbot_
 
 ## 决策日志与隐私 / Decision log & privacy
 
-- 日志写在插件数据目录 `decision_log/decisions-YYYYMMDD.jsonl`，按天滚动，`decision_log_days`（默认 7 天）自动清理。
+`/scene stats` 的今日计数在本地午夜后归零，累计计数只覆盖本次运行。`/scene log` 从最新记录向前读取，跳过损坏的记录。
+
+- 日志写在插件数据目录 `decision_log/decisions-YYYYMMDD.jsonl`，按本地日期轮转。自动清理按 `decision_log_days` 保留最近的日历日（含当天，默认 7 天）。
 - 记录的是**决策元数据**（场景、来源、耗时、会话与发送者 id、拦截事件），**默认不记消息原文**；`decision_log_preview_chars` 默认 0，设为 30–50 才会记截断预览。
 - `/scene stats`、`/scene log` 仅管理员（AstrBot 管理员或刷屏管理员名单）可用。
 - 日志含 QQ 号，**不要提交进 git、不要贴到公开场合**。

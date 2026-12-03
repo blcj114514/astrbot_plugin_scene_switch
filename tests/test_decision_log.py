@@ -188,3 +188,74 @@ def test_format_helpers():
     assert "判定来源：judge=2" in text
     assert "审判：2 次，平均 1.2s，最长 1.5s" in text
     assert "拦截：silence=1" in text
+
+def test_tail_skips_corrupt_records_and_handles_chunk_boundaries(tmp_path, monkeypatch):
+    monkeypatch.setattr(dlog_mod, "_TAIL_CHUNK_BYTES", 17)
+    log = DecisionLog()
+    log.configure(tmp_path, enabled=True)
+    earlier = {"kind": "route", "scene": "早"}
+    latest = {"kind": "route", "scene": "最近", "preview": "跨块" * 100}
+    encode = lambda entry: json.dumps(entry, ensure_ascii=False).encode("utf-8")
+    (tmp_path / "decisions-20260902.jsonl").write_bytes(encode(earlier) + b"\n")
+    (tmp_path / "decisions-20260903.jsonl").write_bytes(
+        b"\n".join([encode(latest), b'"\xff"', b"[]", b"null", b'{"kind":42}', b'{"kind":'])
+    )
+
+    assert log.tail(2) == [latest, earlier]
+    assert log.tail(2, max_files=1) == [latest]
+    assert "最近" in format_recent(log.tail(2))
+
+
+def test_stats_roll_over_before_the_next_event(tmp_path, monkeypatch):
+    class FakeDatetime(real_datetime):
+        value = real_datetime(2026, 9, 2, 23, 59)
+
+        @classmethod
+        def now(cls):
+            return cls.value
+
+    monkeypatch.setattr(dlog_mod, "datetime", FakeDatetime)
+    log = DecisionLog()
+    log.configure(tmp_path, enabled=True)
+    log.append("route", scene="chat", applied=True)
+
+    FakeDatetime.value = real_datetime(2026, 9, 3)
+
+    snapshot = log.snapshot()
+    assert snapshot["date"] == "20260903"
+    assert snapshot["scene_today"] == {}
+    assert snapshot["scene_total"] == {"chat": 1}
+
+
+def test_retention_includes_today_and_reacts_to_config_changes(tmp_path, monkeypatch):
+    class FakeDatetime(real_datetime):
+        @classmethod
+        def now(cls):
+            return real_datetime(2026, 9, 3, 8)
+
+    monkeypatch.setattr(dlog_mod, "datetime", FakeDatetime)
+    today = tmp_path / "decisions-20260903.jsonl"
+    yesterday = tmp_path / "decisions-20260902.jsonl"
+    other = tmp_path / "decisions-2026.jsonl"
+    for path in (today, yesterday, other):
+        path.touch()
+
+    log = DecisionLog()
+    log.configure(tmp_path, enabled=True, days=2)
+    log.sweep()
+    assert yesterday.exists()
+
+    log.configure(tmp_path, enabled=True, days=1)
+    log.sweep()
+    assert today.exists()
+    assert not yesterday.exists()
+    assert other.exists()
+
+
+def test_nonfinite_latency_does_not_break_logging_or_display(tmp_path):
+    log = DecisionLog()
+    log.configure(tmp_path, enabled=True)
+    log.append("judge", latency_ms=float("inf"), action="skip")
+
+    assert "latency_ms" not in log.tail(1)[0]
+    assert "审判" in format_entry({"kind": "judge", "latency_ms": float("nan")})

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Keep `/scene log` responsive on large daily files by scanning from the end and skipping malformed records.
+- Reset the displayed daily stats at local midnight, even before the next event. Count the current day toward retention and reapply retention when configuration changes.
+- Show the current GitHub Actions test status in the README.
+
 ## v1.15.2
 
 - New persistent decision log ("debug log"): when `decision_log_enabled` is on, the plugin appends one JSON line per routing decision, judge call (with latency), blocked event (blocklist / silence / slap / flood mute / queue wait), `/scene` command and session-think change to `plugin_data/.../decision_log/decisions-YYYYMMDD.jsonl`, with daily rotation and automatic retention sweep (`decision_log_days`, default 7).
